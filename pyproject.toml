@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sistema-restaurante-tempero"
 version = "1.0.0"
-description = "Sistema de Gestão Integrada - Restaurante Temperô (TED 04)"
+description = "Sistema de Gestão Integrada - Restaurante Temperô"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "streamlit>=1.30.0",
+    "pandas>=2.0.0"
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
