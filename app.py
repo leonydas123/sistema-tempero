@@ -1,499 +1,848 @@
-"""Interface web (Streamlit) do Sistema de Gestão Integrada - Restaurante Temperô.
-
-Execução:  streamlit run app.py
-Esta interface só chama os serviços de src/sistema (domínio, regras e persistência);
-nenhuma regra de negócio fica aqui.
-"""
-import importlib.util
-import json
-import sqlite3
-import sys
-from datetime import date, datetime, time
-from decimal import Decimal
-from pathlib import Path
-from types import SimpleNamespace
-
 import streamlit as st
+import pandas as pd
+from datetime import date
+import urllib.parse
+import sqlite3
+import json
+import re
+import hashlib
+import os
 
-RAIZ = Path(__file__).resolve().parent
-sys.path.insert(0, str(RAIZ / "src"))
-
-from sistema.models.base import (  # noqa: E402
-    Canal, ErroDeDominio, Modalidade, SituacaoCaixa, StatusEntrega, StatusPagamento,
-    StatusPedido, TipoMovimentacao, dinheiro,
+# Configuração da página com layout amplo e visual mobile-first
+st.set_page_config(
+    page_title="App Restaurante - Pedidos e Gestão", 
+    page_icon="🍽️", 
+    layout="wide",
+    initial_sidebar_state="collapsed"
 )
-from sistema.models.pessoas import Funcionario  # noqa: E402
-from sistema.persistence.database import conectar, criar_esquema  # noqa: E402
-from sistema.persistence.repositorios import (  # noqa: E402
-    ClienteRepository, EntregaRepository, FechamentoRepository, FuncionarioRepository,
-    MovimentacaoRepository, PagamentoRepository, PedidoRepository, UsuarioRepository,
-)
-from sistema.services.caixa_service import CaixaService  # noqa: E402
-from sistema.services.pedido_service import EntregaService, PedidoService  # noqa: E402
 
-CAMINHO_BANCO = RAIZ / "data" / "restaurante.db"
-CAMINHO_DADOS = RAIZ / "data" / "dados_iniciais.json"
-PASTA_COMPROVANTES = RAIZ / "data" / "comprovantes"
+# Criar pasta para imagens se não existir
+if not os.path.exists("imagens_produtos"):
+    os.makedirs("imagens_produtos")
 
-CARNES = ["Panelada", "Assado de Panela", "Costela", "Chambaril", "Frango Grelhado", "Peixe Frito"]
-CARDAPIO = {f"Marmita - {carne}": "20.00" for carne in CARNES}
-CARDAPIO.update({
-    "Suco de Acerola (copo 300 ml)": "7.00", "Suco de Acerola (jarra 1 L)": "14.00",
-    "Suco de Cajá (copo 300 ml)": "9.00", "Suco de Cajá (jarra 1 L)": "18.00",
-    "Suco de Maracujá (copo 300 ml)": "10.00", "Suco de Maracujá (jarra 1 L)": "20.00",
-    "Coca-Cola lata 300 ml": "6.00", "Fanta lata 300 ml": "6.00", "Água mineral 500 ml": "4.00",
-})
+# ==========================================
+# CONEXÃO E BANCO DE DADOS PERSISTENTE (SQLITE)
+# ==========================================
+DB_FILE = "restaurante.db"
 
-st.set_page_config(page_title="Restaurante Temperô", page_icon="🍽️", layout="centered")
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
 
+def init_db():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS configuracoes (
+            chave TEXT PRIMARY KEY,
+            valor TEXT
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS estoque (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item TEXT,
+            categoria TEXT,
+            subcategoria TEXT DEFAULT 'Refrigerante',
+            qtd REAL,
+            unidade TEXT,
+            preco_unitario REAL DEFAULT 5.00,
+            consumo_por_marmita REAL,
+            data TEXT,
+            ordem INTEGER DEFAULT 99,
+            imagem_path TEXT DEFAULT ''
+        )
+    """)
 
-# ------------------------------------------------------------- infraestrutura
-def estilo() -> None:
-    st.markdown("""
-        <style>
-        .app-header {background: linear-gradient(135deg, #059669 0%, #10b981 100%);
-            padding: 18px; border-radius: 16px; color: white; text-align: center;
-            margin-bottom: 14px;}
-        .app-header h1 {color: #ffffff !important; font-size: 1.6rem; margin: 0;}
-        .app-header p {color: #e6f4ea; font-size: 0.9rem; margin: 4px 0 0 0;}
-        .stButton>button {border-radius: 12px; font-weight: 700; width: 100%;}
-        </style>
-        <div class='app-header'><h1>🍽️ Restaurante Temperô</h1>
-        <p>Sistema de Gestão Integrada</p></div>
-    """, unsafe_allow_html=True)
-
-
-def garantir_dados_iniciais(conn) -> None:
-    """Na primeira execução, aplica a mesma carga inicial do scripts/seed.py."""
-    if UsuarioRepository(conn).obter_por_login("gestor") is None:
-        spec = importlib.util.spec_from_file_location("seed", RAIZ / "scripts" / "seed.py")
-        seed = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(seed)
-        with open(CAMINHO_DADOS, encoding="utf-8") as arquivo:
-            seed.carregar_dados_iniciais(conn, json.load(arquivo))
-
-
-def montar(conn) -> SimpleNamespace:
-    clientes = ClienteRepository(conn)
-    funcionarios = FuncionarioRepository(conn)
-    pedidos = PedidoRepository(conn, clientes)
-    entregas = EntregaRepository(conn, pedidos, funcionarios)
-    movs = MovimentacaoRepository(conn)
-    fechs = FechamentoRepository(conn)
-    pagamentos = PagamentoRepository(conn, funcionarios, movs)
-    return SimpleNamespace(
-        clientes=clientes, funcionarios=funcionarios, usuarios=UsuarioRepository(conn),
-        svc_pedidos=PedidoService(pedidos, clientes),
-        svc_entregas=EntregaService(entregas, pedidos),
-        svc_caixa=CaixaService(movs, fechs, pagamentos),
-    )
-
-
-def tentar(funcao):
-    """Executa uma ação; regra de negócio violada vira mensagem, sem derrubar a tela."""
     try:
-        return True, funcao()
-    except (ErroDeDominio, sqlite3.IntegrityError) as erro:
-        st.error(str(erro))
-        return False, None
+        cursor.execute("ALTER TABLE estoque ADD COLUMN ordem INTEGER DEFAULT 99")
+    except sqlite3.OperationalError:
+        pass
 
+    try:
+        cursor.execute("ALTER TABLE estoque ADD COLUMN imagem_path TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
 
-def avisar(mensagem: str, nivel: str = "success") -> None:
-    """Guarda um aviso para aparecer após o st.rerun()."""
-    st.session_state["avisos"] = st.session_state.get("avisos", []) + [(nivel, mensagem)]
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS rendimento_carnes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome_carne TEXT,
+            quilos_preparados REAL,
+            gramas_por_porcao REAL,
+            rendimento_total_marmitas INTEGER,
+            qtd_atual_disponivel REAL,
+            data TEXT
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS cupons_gastos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            data TEXT,
+            produto TEXT,
+            quantidade REAL,
+            preco REAL,
+            uso_pessoal INTEGER DEFAULT 0,
+            hash_cupom TEXT
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS fornecedores (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT,
+            telefone TEXT,
+            categoria TEXT,
+            observacao TEXT
+        )
+    """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS donos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT,
+            cargo TEXT,
+            contato TEXT,
+            observacoes TEXT
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS pedidos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            data TEXT,
+            cliente TEXT,
+            telefone TEXT,
+            horario_retirada TEXT,
+            pedido TEXT,
+            total REAL,
+            pagamento TEXT,
+            nota_info TEXT,
+            estado TEXT,
+            estoque_baixado INTEGER DEFAULT 1
+        )
+    """)
 
-def mostrar_avisos() -> None:
-    avisos = st.session_state.get("avisos", [])
-    st.session_state["avisos"] = []
-    for nivel, mensagem in avisos:
-        (st.warning if nivel == "warning" else st.success)(mensagem)
+    cursor.execute("SELECT COUNT(*) FROM configuracoes")
+    if cursor.fetchone()[0] == 0:
+        menu_padrao = {
+            "carnes": ["Panelada", "Assado de Panela", "Costela", "Chambaril", "Frango Grelhado", "Peixe Frito"],
+            "tipos_arroz": ["Arroz com feijão de caldo", "Arroz misturado / arroz baião", "Sem feijão"],
+            "acompanhamentos_padrao": ["Salada", "Macarrão", "Farofa"],
+            "preco_marmita": 20.00
+        }
+        sucos_padrao = {
+            "Acerola - Copo (300 ml)": 7.00,
+            "Acerola - Jarra (1 L)": 14.00,
+            "Cajá - Copo (300 ml)": 9.00,
+            "Cajá - Jarra (1 L)": 18.00,
+            "Maracujá - Copo (300 ml)": 10.00,
+            "Maracujá - Jarra (1 L)": 20.00
+        }
+        cursor.execute("INSERT INTO configuracoes VALUES ('menu_diario', ?)", (json.dumps(menu_padrao),))
+        cursor.execute("INSERT INTO configuracoes VALUES ('precos_sucos', ?)", (json.dumps(sucos_padrao),))
 
+    cursor.execute("SELECT COUNT(*) FROM estoque")
+    if cursor.fetchone()[0] == 0:
+        itens_estoque_padrao = [
+            ("Coca Cola Lata 300ml", "Bebidas", "Refrigerante", 10.0, "UN", 6.00, 0.0, str(date.today()), 1, ""),
+            ("Fanta Lata 300ml", "Bebidas", "Refrigerante", 20.0, "UN", 6.00, 0.0, str(date.today()), 2, ""),
+            ("Água Mineral 500ml", "Bebidas", "Outros", 30.0, "UN", 4.00, 0.0, str(date.today()), 3, "")
+        ]
+        cursor.executemany("INSERT INTO estoque (item, categoria, subcategoria, qtd, unidade, preco_unitario, consumo_por_marmita, data, ordem, imagem_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", itens_estoque_padrao)
 
-# ----------------------------------------------------------------- telas
-def tela_login(s) -> None:
-    with st.form("form_login"):
-        login = st.text_input("Usuário", key="login_usuario")
-        senha = st.text_input("Senha", type="password", key="login_senha")
-        entrar = st.form_submit_button("Entrar")
-    if entrar:
-        usuario = s.usuarios.autenticar(login, senha)
-        if usuario is None:
-            st.error("Usuário ou senha inválidos.")
-        else:
-            st.session_state["login"] = usuario.login
-            st.rerun()
-    st.caption("Demonstração: gestor/gestor123 · caixa/caixa123 · atendente/atend123 · "
-               "cozinha/cozinha123 · entregador/entrega123")
+    cursor.execute("SELECT COUNT(*) FROM rendimento_carnes")
+    if cursor.fetchone()[0] == 0:
+        cursor.execute("INSERT INTO rendimento_carnes (nome_carne, quilos_preparados, gramas_por_porcao, rendimento_total_marmitas, qtd_atual_disponivel, data) VALUES (?, ?, ?, ?, ?, ?)",
+                       ("Assado de Panela", 7.0, 150.0, 46, 46.0, str(date.today())))
 
+    conn.commit()
+    conn.close()
 
-def aba_novo_pedido(s, usuario) -> None:
-    st.subheader("Novo pedido")
-    canal = Canal(st.selectbox("Canal de origem", [c.value for c in Canal], key="novo_canal"))
-    modalidade = Modalidade(st.radio("Modalidade", [m.value for m in Modalidade],
-                                     horizontal=True, key="novo_modalidade"))
+init_db()
 
-    busca = st.text_input("Buscar cliente (telefone ou nome)", key="novo_busca")
-    cliente = None
-    encontrados = s.svc_pedidos.buscar_clientes(busca) if busca.strip() else []
-    if encontrados:
-        rotulos = {c.id_cliente: f"{c.nome} - {c.telefone}" for c in encontrados}
-        escolhido = st.selectbox("Cliente", list(rotulos), format_func=rotulos.get,
-                                 key="novo_cliente")
-        cliente = s.clientes.obter(escolhido)
-        if modalidade is Modalidade.ENTREGA and not cliente.possui_endereco_valido():
-            st.warning("Cliente sem endereço válido: a entrega não poderá ser concluída (RN04).")
-    elif busca.strip():
-        st.info("Nenhum cliente encontrado. Cadastre abaixo.")
+# ==========================================
+# FUNÇÕES DE BANCO E REGRA DE NEGÓCIO
+# ==========================================
+def parse_float(val):
+    if isinstance(val, (int, float)):
+        return float(val)
+    val_str = str(val).replace(",", ".").strip()
+    try:
+        return float(val_str)
+    except ValueError:
+        return 0.0
 
-    with st.expander("➕ Cadastrar novo cliente"):
-        with st.form("form_cliente", clear_on_submit=True):
-            nome = st.text_input("Nome", key="cli_nome")
-            telefone = st.text_input("Telefone com DDD", key="cli_telefone")
-            endereco = st.text_input("Endereço completo", key="cli_endereco")
-            referencia = st.text_input("Ponto de referência", key="cli_referencia")
-            if st.form_submit_button("Cadastrar cliente"):
-                ok, _ = tentar(lambda: s.svc_pedidos.cadastrar_cliente(
-                    nome, telefone, endereco, referencia))
-                if ok:
-                    avisar(f"Cliente {nome} cadastrado. Busque pelo telefone para usá-lo.")
-                    st.rerun()
+def carregar_config(chave):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT valor FROM configuracoes WHERE chave = ?", (chave,))
+    row = cursor.fetchone()
+    conn.close()
+    return json.loads(row["valor"]) if row else {}
 
-    itens = st.session_state.setdefault("itens_novo", [])
-    col_produto, col_qtd = st.columns([3, 1])
-    produto = col_produto.selectbox("Produto", list(CARDAPIO), key="novo_produto")
-    quantidade = col_qtd.number_input("Qtd", min_value=1, value=1, step=1, key="novo_qtd")
-    obs_item = st.text_input("Observação do item (opcional)", key="novo_obs_item")
-    if st.button("➕ Adicionar item"):
-        itens.append({"produto": produto, "quantidade": int(quantidade),
-                      "valor_unitario": CARDAPIO[produto], "observacao": obs_item})
+def salvar_config(chave, dados):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR REPLACE INTO configuracoes (chave, valor) VALUES (?, ?)", (chave, json.dumps(dados)))
+    conn.commit()
+    conn.close()
+
+def carregar_estoque():
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM estoque ORDER BY ordem ASC, id DESC", conn)
+    conn.close()
+    return df.to_dict("records")
+
+def salvar_item_estoque(item, categoria, subcategoria, qtd, unidade, preco_unit, consumo, data_ent, ordem, imagem_path):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO estoque (item, categoria, subcategoria, qtd, unidade, preco_unitario, consumo_por_marmita, data, ordem, imagem_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (item, categoria, subcategoria, qtd, unidade, preco_unit, consumo, str(data_ent), ordem, imagem_path))
+    conn.commit()
+    conn.close()
+
+def atualizar_item_estoque(id_item, campo, valor):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(f"UPDATE estoque SET {campo} = ? WHERE id = ?", (valor, id_item))
+    conn.commit()
+    conn.close()
+
+def deletar_item_estoque(id_item):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM estoque WHERE id = ?", (id_item,))
+    conn.commit()
+    conn.close()
+
+def baixar_estoque_item(nome_item_procurado, qtd_a_baixar):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, qtd FROM estoque WHERE LOWER(item) LIKE ?", (f"%{nome_item_procurado.lower()}%",))
+    row = cursor.fetchone()
+    if row:
+        item_id = row["id"]
+        qtd_atual = float(row["qtd"])
+        nova_qtd = max(0.0, qtd_atual - float(qtd_a_baixar))
+        cursor.execute("UPDATE estoque SET qtd = ? WHERE id = ?", (nova_qtd, item_id))
+        conn.commit()
+    conn.close()
+
+def estornar_estoque_item(nome_item_procurado, qtd_a_estornar):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, qtd FROM estoque WHERE LOWER(item) LIKE ?", (f"%{nome_item_procurado.lower()}%",))
+    row = cursor.fetchone()
+    if row:
+        item_id = row["id"]
+        qtd_atual = float(row["qtd"])
+        nova_qtd = qtd_atual + float(qtd_a_estornar)
+        cursor.execute("UPDATE estoque SET qtd = ? WHERE id = ?", (nova_qtd, item_id))
+        conn.commit()
+    conn.close()
+
+def carregar_carnes_rendimento():
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM rendimento_carnes ORDER BY id DESC", conn)
+    conn.close()
+    return df.to_dict("records")
+
+def salvar_carne_rendimento(nome_carne, quilos, gramas_porc, data_reg):
+    quilos_g = float(quilos) * 1000.0
+    rendimento = int(quilos_g / float(gramas_porc)) if float(gramas_porc) > 0 else 0
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO rendimento_carnes (nome_carne, quilos_preparados, gramas_por_porcao, rendimento_total_marmitas, qtd_atual_disponivel, data) VALUES (?, ?, ?, ?, ?, ?)",
+                   (nome_carne, float(quilos), float(gramas_porc), rendimento, float(rendimento), str(data_reg)))
+    conn.commit()
+    conn.close()
+
+def carregar_cupons():
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM cupons_gastos ORDER BY id DESC", conn)
+    conn.close()
+    return df.to_dict("records")
+
+def carregar_fornecedores():
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM fornecedores ORDER BY id DESC", conn)
+    conn.close()
+    return df.to_dict("records")
+
+def carregar_donos():
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM donos ORDER BY id DESC", conn)
+    conn.close()
+    return df.to_dict("records")
+
+def carregar_pedidos():
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM pedidos ORDER BY id DESC", conn)
+    conn.close()
+    return df.to_dict("records")
+
+def salvar_pedido(data_ped, cliente, telefone, horario, pedido_str, total, pagamento, nota_info):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO pedidos (data, cliente, telefone, horario_retirada, pedido, total, pagamento, nota_info, estado, estoque_baixado)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pendente', 1)
+    """, (str(data_ped), str(cliente), str(telefone), str(horario), str(pedido_str), float(total), str(pagamento), str(nota_info)))
+    conn.commit()
+    conn.close()
+
+def atualizar_status_pedido(id_ped, novo_estado):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE pedidos SET estado = ? WHERE id = ?", (novo_estado, id_ped))
+    conn.commit()
+    conn.close()
+
+# ==========================================
+# PARSER INTELIGENTE
+# ==========================================
+def processar_fala_inteligente(texto_fala, preco_marmita_base, precos_sucos_dict):
+    itens_extraidos = []
+    texto = texto_fala.lower()
+    
+    preco_suco_encontrado = 0.0
+    suco_desc = ""
+    
+    for chave_suco, preco_suco in precos_sucos_dict.items():
+        sabor = chave_suco.split(" - ")[0].lower()
+        if sabor in texto:
+            if "jarra" in texto or "1 l" in texto:
+                if "jarra" in chave_suco.lower() or "1 l" in chave_suco.lower():
+                    suco_desc = f"1x Suco de {sabor.capitalize()} (Jarra 1L)"
+                    preco_suco_encontrado = float(preco_suco)
+                    break
+            else:
+                if "copo" in chave_suco.lower() or "300 ml" in chave_suco.lower():
+                    suco_desc = f"1x Suco de {sabor.capitalize()} (Copo 300ml)"
+                    preco_suco_encontrado = float(preco_suco)
+                    break
+
+    if suco_desc and preco_suco_encontrado > 0:
+        itens_extraidos.append({
+            "quantidade": 1,
+            "item_principal": suco_desc,
+            "detalhes": "Adicionado via Pedido Inteligente",
+            "preco": preco_suco_encontrado
+        })
+
+    qtd_marmitas = 1
+    if "duas" in texto or "2" in texto:
+        qtd_marmitas = 2
+    elif "tres" in texto or "três" in texto or "3" in texto:
+        qtd_marmitas = 3
+
+    partes = re.split(r'e|uma|outra|\,', texto)
+    partes_marmitas = [p.strip() for p in partes if ("costela" in p or "carne" in p or "feijão" in p or "marmita" in p or "salada" in p or "assado" in p)]
+    
+    if not partes_marmitas:
+        partes_marmitas = [texto_fala]
+
+    for i in range(min(qtd_marmitas, len(partes_marmitas) if len(partes_marmitas) > 1 else qtd_marmitas)):
+        detalhe_item = partes_marmitas[i] if i < len(partes_marmitas) else partes_marmitas[0]
+        itens_extraidos.append({
+            "quantidade": 1,
+            "item_principal": f"1x Refeição Marmita #{i+1}",
+            "detalhes": detalhe_item.strip().capitalize(),
+            "preco": float(preco_marmita_base)
+        })
+
+    return itens_extraidos
+
+# ==========================================
+# DESIGN E ESTILO CSS
+# ==========================================
+st.markdown("""
+    <style>
+    .main {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .app-header {
+        background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+        padding: 20px;
+        border-radius: 16px;
+        color: white;
+        text-align: center;
+        box-shadow: 0 10px 25px -5px rgba(16, 185, 129, 0.4);
+        margin-bottom: 20px;
+    }
+    .app-header h1 {
+        color: #ffffff !important;
+        font-size: 1.8rem;
+        font-weight: 800;
+        margin: 0;
+    }
+    .app-header p {
+        color: #e6f4ea;
+        font-size: 0.95rem;
+        margin-top: 6px;
+    }
+    .stButton>button {
+        border-radius: 12px !important;
+        font-weight: 700 !important;
+        background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
+        color: white !important;
+        border: none !important;
+        padding: 0.65rem 1.2rem !important;
+        box-shadow: 0 4px 12px rgba(16, 185, 129, 0.25) !important;
+        transition: all 0.2s ease-in-out !important;
+        width: 100% !important;
+    }
+    div[data-testid="stExpander"] {
+        border-radius: 12px !important;
+        border: 1px solid #10b981 !important;
+        margin-bottom: 12px !important;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+if "modo_admin" not in st.session_state:
+    st.session_state.modo_admin = False
+
+if "form_refeicao_key" not in st.session_state:
+    st.session_state.form_refeicao_key = 0
+
+if "form_bebida_key" not in st.session_state:
+    st.session_state.form_bebida_key = 0
+
+if "form_suco_key" not in st.session_state:
+    st.session_state.form_suco_key = 0
+
+menu_diario = carregar_config("menu_diario")
+precos_sucos = carregar_config("precos_sucos")
+
+# ==========================================
+# PAINEL ADMINISTRATIVO
+# ==========================================
+if st.session_state.modo_admin:
+    st.markdown("""
+        <div class='app-header'>
+            <h1>🔒 Painel de Gestão & Administração</h1>
+            <p>Seus registros ficam permanentemente salvos no sistema por tempo indeterminado.</p>
+        </div>
+    """, unsafe_allow_html=True)
+    
+    if st.button("⬅️ Voltar para a Visão do Cliente"):
+        st.session_state.modo_admin = False
         st.rerun()
 
-    total = Decimal("0.00")
-    for i, item in enumerate(itens):
-        col_texto, col_remover = st.columns([5, 1])
-        subtotal = dinheiro(item["valor_unitario"]) * item["quantidade"]
-        col_texto.write(f"{item['quantidade']}x {item['produto']} — R$ {subtotal:.2f}")
-        if col_remover.button("🗑️", key=f"remover_{i}"):
-            itens.pop(i)
+    st.divider()
+
+    admin_tab1, admin_tab2, admin_tab3, admin_tab_carnes, admin_tab8, admin_tab5, admin_tab6, admin_tab7, admin_tab4 = st.tabs([
+        "⚙️ Cardápio & Preços", 
+        "📋 Pedidos & Comandas", 
+        "📦 Estoque & Ordem",
+        "🥩 Rendimento de Carnes",
+        "🧾 Cupons & Gastos",
+        "🤝 Fornecedores",
+        "👑 Donos",
+        "📈 Relatórios",
+        "📊 Fechamento de Caixa"
+    ])
+    
+    with admin_tab1:
+        st.markdown("#### 🥩 Configuração de Carnes do Dia")
+        novas_carnes = st.text_area("Lista de Carnes (separadas por vírgula):", value=", ".join(menu_diario["carnes"]))
+        
+        st.divider()
+        st.markdown("#### 🍚 Opções de Acompanhamento Base")
+        novos_tipos_arroz = st.text_area("Opções Base (separadas por vírgula):", value=", ".join(menu_diario["tipos_arroz"]))
+
+        st.divider()
+        st.markdown("#### 🥗 Outros Acompanhamentos")
+        novos_acompanhamentos = st.text_area("Outros Acompanhamentos:", value=", ".join(menu_diario["acompanhamentos_padrao"]))
+        
+        st.divider()
+        st.markdown("#### 💰 Preço Padrão da Refeição")
+        preco_marmita_novo = st.number_input("Preço Padrão (R$):", value=float(menu_diario["preco_marmita"]), step=1.00)
+        
+        st.divider()
+        st.markdown("#### 🧃 Gestão de Preços e Sabores de Sucos Naturais")
+        novos_precos_sucos = {}
+        for chave_suco, preco_atual in precos_sucos.items():
+            novos_precos_sucos[chave_suco] = st.number_input(f"Preço ({chave_suco}) (R$):", min_value=0.0, value=float(preco_atual), step=0.50)
+
+        if st.button("💾 Salvar Alterações do Cardápio & Sucos", type="primary"):
+            menu_diario["carnes"] = [c.strip() for c in novas_carnes.split(",") if c.strip()]
+            menu_diario["tipos_arroz"] = [r.strip() for r in novos_tipos_arroz.split(",") if r.strip()]
+            menu_diario["acompanhamentos_padrao"] = [a.strip() for a in novos_acompanhamentos.split(",") if a.strip()]
+            menu_diario["preco_marmita"] = preco_marmita_novo
+            salvar_config("menu_diario", menu_diario)
+            salvar_config("precos_sucos", novos_precos_sucos)
+            st.success("✨ Cardápio atualizado!")
             st.rerun()
-        total += subtotal
-    if itens:
-        st.markdown(f"**Total: R$ {total:.2f}**")
-
-    mesa = st.text_input("Mesa (salão/balcão)", key="novo_mesa")
-    observacoes = st.text_input("Observações para a cozinha", key="novo_observacoes")
-    if st.button("✅ Registrar pedido", type="primary"):
-        ok, pedido = tentar(lambda: s.svc_pedidos.registrar_pedido(
-            canal, modalidade, list(itens), cliente, mesa, observacoes))
-        if ok:
-            st.session_state["itens_novo"] = []
-            avisar(f"Pedido #{pedido.id_pedido} registrado — R$ {pedido.total:.2f}")
-            st.rerun()
-
-
-def aba_cozinha(s, usuario) -> None:
-    st.subheader("Fila de produção")
-    fila = s.svc_pedidos.fila_producao()
-    if not fila:
-        st.info("Nenhum pedido ativo.")
-        return
-    pode_atualizar = usuario.tem_permissao("pedidos.atualizar_status")
-    for pedido in fila:
-        with st.container(border=True):
-            minutos = int((datetime.now() - pedido.data_hora).total_seconds() // 60)
-            origem = pedido.cliente.nome if pedido.cliente else f"Mesa {pedido.mesa}"
-            st.markdown(f"**#{pedido.id_pedido} · {pedido.status.value}** — "
-                        f"{pedido.canal.value} · {pedido.modalidade.value}")
-            st.caption(f"{origem} · há {minutos} min · R$ {pedido.total:.2f}")
-            for item in pedido.itens:
-                st.write(f"• {item}" + (f" ({item.observacao})" if item.observacao else ""))
-            if pedido.observacoes:
-                st.write(f"📝 {pedido.observacoes}")
-            if not pode_atualizar:
-                continue
-            for novo in sorted(pedido.transicoes_permitidas(), key=lambda x: x.value):
-                if novo is StatusPedido.SAIU_PARA_ENTREGA:
-                    continue  # quem coloca em rota é a aba Entregas
-                rotulo = "✖ Cancelar" if novo is StatusPedido.CANCELADO else f"→ {novo.value}"
-                if st.button(rotulo, key=f"pedido_{pedido.id_pedido}_{novo.name}"):
-                    ok, _ = tentar(lambda: s.svc_pedidos.atualizar_status(pedido, novo, usuario))
-                    if ok:
+            
+    with admin_tab2:
+        st.markdown("#### 📥 Pedidos Recebidos")
+        lista_pedidos = carregar_pedidos()
+        if not lista_pedidos:
+            st.info("Nenhum pedido encontrado.")
+        else:
+            for ped in lista_pedidos:
+                with st.expander(f"📦 Pedido #{ped['id']} - {ped['cliente']} | Status: {ped['estado']} (R$ {ped['total']:.2f})"):
+                    st.write(f"📅 Data: {ped['data']} | ⏰ Retirada: {ped['horario_retirada']}")
+                    st.write(f"📱 Telefone: {ped['telefone']}")
+                    st.write(f"🍽️ Itens: {ped['pedido']}")
+                    st.write(f"💳 Pagamento: {ped['pagamento']}")
+                    
+                    novo_estado = st.selectbox("Atualizar Status:", ["Pendente", "Em Preparo", "Pronto p/ Retirada", "Pago / Concluído", "Cancelado"],
+                                               index=["Pendente", "Em Preparo", "Pronto p/ Retirada", "Pago / Concluído", "Cancelado"].index(ped['estado']),
+                                               key=f"status_sel_{ped['id']}")
+                    if st.button("💾 Confirmar Status", key=f"btn_status_{ped['id']}"):
+                        atualizar_status_pedido(ped['id'], novo_estado)
+                        st.success("Status atualizado!")
                         st.rerun()
 
+    with admin_tab3:
+        st.markdown("#### 📦 Controle de Estoque, Ordem e Imagens")
+        with st.form("form_novo_item_estoque"):
+            st.markdown("##### ➕ Cadastrar Novo Item / Bebida")
+            col_e1, col_e2, col_e3 = st.columns(3)
+            with col_e1:
+                nome_item = st.text_input("Nome do Item (ex: Coca Mini 250ml):")
+                data_item = st.date_input("Data de Entrada:", value=date.today())
+            with col_e2:
+                cat_item = st.selectbox("Categoria:", ["Bebidas", "Cozinha / Estocáveis", "Verduras", "Embalagens e Marmitas"])
+                subcat_item = st.selectbox("Tipo de Bebida:", ["Refrigerante", "Suco Natural", "Outros"])
+                un_item = st.selectbox("Unidade:", ["UN", "KG", "Litros", "Pacotes"])
+            with col_e3:
+                qtd_input = st.text_input("Quantidade Inicial:", value="15.0")
+                preco_unit_input = st.text_input("Preço de Venda (R$):", value="5.00")
+                ordem_input = st.number_input("Ordem de Exibição (1 = Primeiro):", min_value=1, value=1, step=1)
 
-def aba_entregas(s, usuario) -> None:
-    st.subheader("Entregas")
-    if usuario.tem_permissao("entregas.atribuir"):
-        st.markdown("##### 1. Triagem e atribuição")
-        triagem = s.svc_entregas.triar_pedidos_para_entrega()
-        entregadores = {f.id_funcionario: f.nome for f in s.funcionarios.listar(apenas_ativos=True)
-                        if f.eh_entregador()}
-        if not triagem:
-            st.caption("Nenhum pedido de entrega aguardando entregador.")
-        for pedido in triagem:
-            with st.container(border=True):
-                endereco = (pedido.cliente.endereco if pedido.cliente and pedido.cliente.endereco
-                            else "SEM ENDEREÇO")
-                st.markdown(f"**#{pedido.id_pedido}** · {pedido.status.value} · {endereco}")
-                if not entregadores:
-                    st.warning("Cadastre um funcionário com cargo 'Entregador'.")
-                    continue
-                escolhido = st.selectbox("Entregador", list(entregadores),
-                                         format_func=entregadores.get,
-                                         key=f"entregador_{pedido.id_pedido}")
-                if st.button("Atribuir entregador", key=f"atribuir_{pedido.id_pedido}"):
-                    ok, _ = tentar(lambda: s.svc_entregas.atribuir_entregador(
-                        pedido, s.funcionarios.obter(escolhido)))
-                    if ok:
-                        avisar(f"Entregador atribuído ao pedido #{pedido.id_pedido}.")
-                        st.rerun()
+            foto_produto = st.file_uploader("Foto / Imagem do Produto (Opcional):", type=["jpg", "jpeg", "png"])
 
-    st.markdown("##### 2. Fila de pendências")
-    pode_operar = usuario.tem_permissao("entregas.confirmar")
-    pendencias = s.svc_entregas.fila_pendencias()
-    if not pendencias:
-        st.caption("Nenhuma entrega aguardando coleta ou em rota.")
-    for entrega in pendencias:
-        with st.container(border=True):
-            quem = entrega.entregador.nome if entrega.entregador else "—"
-            st.markdown(f"**#{entrega.pedido.id_pedido}** · {entrega.status.value} · {quem}")
-            if not pode_operar:
-                continue
-            chave = entrega.pedido.id_pedido
-            if entrega.status is StatusEntrega.AGUARDANDO_COLETA:
-                if st.button("🛵 Iniciar rota", key=f"rota_{chave}"):
-                    ok, _ = tentar(lambda: s.svc_entregas.iniciar_rota(entrega))
-                    if ok:
-                        st.rerun()
-            elif entrega.status is StatusEntrega.EM_ROTA:
-                if st.button("✅ Confirmar entrega (online)", key=f"online_{chave}"):
-                    ok, _ = tentar(lambda: s.svc_entregas.confirmar_entrega(entrega, online=True))
-                    if ok:
-                        st.rerun()
-                if st.button("📴 Confirmar OFFLINE", key=f"offline_{chave}"):
-                    ok, _ = tentar(lambda: s.svc_entregas.confirmar_entrega(entrega, online=False))
-                    if ok:
-                        avisar("Confirmação salva localmente (pendente de sincronização).", "warning")
-                        st.rerun()
-                if st.button("⚠️ Registrar ocorrência", key=f"ocorrencia_{chave}"):
-                    ok, _ = tentar(lambda: s.svc_entregas.registrar_ocorrencia(entrega))
-                    if ok:
-                        st.rerun()
+            if st.form_submit_button("💾 Salvar no Estoque", type="primary"):
+                qtd_val = parse_float(qtd_input)
+                preco_val = parse_float(preco_unit_input)
+                
+                img_path_saved = ""
+                if foto_produto:
+                    img_path_saved = os.path.join("imagens_produtos", f"{hashlib.md5(foto_produto.read()).hexdigest()}_{foto_produto.name}")
+                    with open(img_path_saved, "wb") as f:
+                        f.write(foto_produto.getbuffer())
 
-    st.markdown("##### 3. Sincronização offline")
-    pendentes = s.svc_entregas.pendentes_de_sincronizacao()
-    st.caption(f"{len(pendentes)} confirmação(ões) offline aguardando sincronização.")
-    if pendentes and pode_operar and st.button("🔄 Sincronizar agora"):
-        registros = [{"id_pedido": e.pedido.id_pedido, "timestamp_local": e.data_hora}
-                     for e in pendentes]
-        ok, resultado = tentar(lambda: s.svc_entregas.sincronizar(registros))
-        if ok:
-            avisar(f"Sincronizadas: {resultado['aplicados']} · duplicadas ignoradas: "
-                   f"{resultado['duplicados']}")
-            st.rerun()
-
-
-def aba_caixa(s, usuario) -> None:
-    st.subheader("Caixa")
-    st.metric("Saldo esperado (período aberto)", f"R$ {s.svc_caixa.saldo_esperado():.2f}")
-
-    if usuario.tem_permissao("caixa.registrar"):
-        with st.form("form_movimentacao", clear_on_submit=True):
-            tipo = st.radio("Tipo", [t.value for t in TipoMovimentacao], horizontal=True, key="mov_tipo")
-            valor = st.text_input("Valor (R$)", key="mov_valor")
-            descricao = st.text_input("Descrição", key="mov_descricao")
-            categoria = st.text_input("Categoria (ex.: Vendas, Insumos)", key="mov_categoria")
-            if st.form_submit_button("Registrar movimentação"):
-                ok, _ = tentar(lambda: s.svc_caixa.registrar_movimentacao(
-                    TipoMovimentacao(tipo), valor, descricao, categoria))
-                if ok:
-                    avisar("Movimentação registrada.")
+                if not nome_item:
+                    st.error("Informe o nome do item.")
+                else:
+                    salvar_item_estoque(nome_item, cat_item, subcat_item, qtd_val, un_item, preco_val, 0.0, data_item, int(ordem_input), img_path_saved)
+                    st.success("✨ Item salvo com sucesso!")
                     st.rerun()
 
-    st.markdown("##### Extrato")
-    col_de, col_ate = st.columns(2)
-    inicio = col_de.date_input("De", value=date.today().replace(day=1), key="extrato_de")
-    fim = col_ate.date_input("Até", value=date.today(), key="extrato_ate")
-    col_tipo, col_cat = st.columns(2)
-    tipo_filtro = col_tipo.selectbox("Tipo", ["Todos"] + [t.value for t in TipoMovimentacao],
-                                     key="filtro_tipo")
-    categoria_filtro = col_cat.text_input("Categoria", key="filtro_categoria")
-    extrato = s.svc_caixa.consultar_extrato(
-        datetime.combine(inicio, time.min), datetime.combine(fim, time(23, 59, 59)),
-        None if tipo_filtro == "Todos" else TipoMovimentacao(tipo_filtro),
-        categoria_filtro.strip() or None)
-    if extrato:
-        st.dataframe([{"Data/hora": f"{m.data_hora:%d/%m/%Y %H:%M}", "Tipo": m.tipo.value,
-                       "Valor": f"R$ {m.valor:.2f}", "Descrição": m.descricao,
-                       "Categoria": m.categoria, "Período fechado": "Sim" if m.fechada else "Não"}
-                      for m in extrato], hide_index=True)
-    else:
-        st.caption("Nenhuma movimentação no filtro.")
+        st.divider()
+        estoque_atual = carregar_estoque()
+        cat_selecionada = st.radio("Filtrar Categoria:", ["Bebidas", "Cozinha / Estocáveis", "Verduras", "Embalagens e Marmitas"], horizontal=True)
 
-    if usuario.tem_permissao("caixa.fechar"):
-        st.markdown("##### Fechamento de caixa")
-        with st.form("form_fechamento"):
-            fisico = st.text_input("Saldo físico apurado (R$)", key="fisico")
-            if st.form_submit_button("🔒 Fechar caixa"):
-                ok, fechamento = tentar(lambda: s.svc_caixa.fechar_caixa(fisico, usuario))
-                if ok:
-                    nivel = ("success" if fechamento.situacao is SituacaoCaixa.CONFERIDO
-                             else "warning")
-                    avisar(str(fechamento), nivel)
+        for item_est in estoque_atual:
+            if item_est["categoria"] == cat_selecionada:
+                col_i1, col_i2, col_i3, col_i4, col_i5 = st.columns([2, 1, 1, 1, 1])
+                with col_i1:
+                    st.write(f"• **{item_est['item']}**")
+                    if item_est['qtd'] <= 0:
+                        st.caption("🔴 ESGOTADO")
+                with col_i2:
+                    nova_ordem = st.number_input("Ordem", value=int(item_est.get('ordem', 99)), step=1, key=f"ordem_{item_est['id']}")
+                    if nova_ordem != item_est.get('ordem', 99):
+                        atualizar_item_estoque(item_est['id'], "ordem", nova_ordem)
+                        st.rerun()
+                with col_i3:
+                    nova_qtd = st.number_input("Qtd", value=float(item_est['qtd']), step=1.0, key=f"est_qtd_{item_est['id']}")
+                    if nova_qtd != item_est['qtd']:
+                        atualizar_item_estoque(item_est['id'], "qtd", nova_qtd)
+                with col_i4:
+                    novo_preco = st.number_input("Preço R$", value=float(item_est.get('preco_unitario', 5.0)), step=0.5, key=f"est_preco_{item_est['id']}")
+                    if novo_preco != item_est.get('preco_unitario', 5.0):
+                        atualizar_item_estoque(item_est['id'], "preco_unitario", novo_preco)
+                with col_i5:
+                    if st.button("🗑️ Deletar", key=f"del_est_{item_est['id']}"):
+                        deletar_item_estoque(item_est['id'])
+                        st.rerun()
+                st.markdown("---")
+
+    with admin_tab_carnes:
+        st.markdown("#### 🥩 Controle de Rendimento de Carnes")
+        with st.form("form_novo_rendimento_carne"):
+            col_rc1, col_rc2 = st.columns(2)
+            with col_rc1:
+                nome_c_input = st.text_input("Nome da Carne:", value="Costela")
+                quilos_prep = st.text_input("Quilos Preparados:", value="7.0")
+            with col_rc2:
+                gramas_porc_input = st.text_input("Gramas por porção:", value="150")
+                data_c_reg = st.date_input("Data:", value=date.today())
+
+            if st.form_submit_button("💾 Salvar Rendimento", type="primary"):
+                salvar_carne_rendimento(nome_c_input, parse_float(quilos_prep), parse_float(gramas_porc_input), data_c_reg)
+                st.success("Salvo!")
+                st.rerun()
+
+        for c_r in carregar_carnes_rendimento():
+            st.write(f"• **{c_r['nome_carne']}** | Restam: **{int(c_r['qtd_atual_disponivel'])} marmitas**")
+
+    with admin_tab8:
+        st.markdown("#### 🧾 Cupons & Gastos")
+        for c in carregar_cupons():
+            st.write(f"• {c['produto']} - R$ {c['preco']:.2f}")
+
+    with admin_tab5:
+        st.markdown("#### 🤝 Fornecedores")
+        for f in carregar_fornecedores():
+            st.write(f"• {f['nome']} - {f['telefone']}")
+
+    with admin_tab6:
+        st.markdown("#### 👑 Gestão de Sócios")
+        for d in carregar_donos():
+            st.write(f"• {d['nome']} ({d['cargo']})")
+
+    with admin_tab7:
+        st.markdown("#### 📈 Relatórios Gerais")
+        lista_p = carregar_pedidos()
+        if lista_p:
+            st.bar_chart(pd.DataFrame(lista_p)['estado'].value_counts())
+
+    with admin_tab4:
+        st.markdown("#### 📊 Fechamento e Controle de Caixa")
+        pedidos_todos = carregar_pedidos()
+        data_caixa = st.date_input("Data do Caixa:", value=date.today())
+        pedidos_dia = [p for p in pedidos_todos if str(p['data']) == str(data_caixa) and p['estado'] == 'Pago / Concluído']
+        total_bruto = sum([p['total'] for p in pedidos_dia])
+        st.metric("💰 Total Vendido no Dia", f"R$ {total_bruto:.2f}")
+
+# ==========================================
+# VISÃO DO CLIENTE
+# ==========================================
+else:
+    st.markdown("""
+        <div class='app-header'>
+            <h1>🍽️ Restaurante Digital</h1>
+            <p>Monte seu pedido clicando nas opções ou falando por voz/texto inteligente!</p>
+        </div>
+    """, unsafe_allow_html=True)
+    
+    col_cli1, col_cli2 = st.columns(2)
+    with col_cli1:
+        nome_cliente = st.text_input("Seu Nome:")
+    with col_cli2:
+        telefone_cliente = st.text_input("Seu Telefone / WhatsApp com DDD:")
+
+    horario_retirada = st.text_input("Horário Desejado para Retirada:", value="12:00")
+
+    if "carrinho_atual" not in st.session_state:
+        st.session_state.carrinho_atual = []
+
+    st.markdown("---")
+    if len(st.session_state.carrinho_atual) > 0:
+        st.info(f"🛒 **Seu carrinho contém {len(st.session_state.carrinho_atual)} item(ns).** Role até o final para enviar.")
+
+    modo_pedido = st.radio("Como prefere fazer o seu pedido?", ["📝 Modo Tradicional (Manual)", "🎙️ Modo Inteligente por Voz / Texto Livre"], horizontal=True)
+
+    if modo_pedido == "📝 Modo Tradicional (Manual)":
+        st.markdown("### 🥗 1️⃣ Monte a sua Refeição")
+        k = st.session_state.form_refeicao_key
+
+        carnes_cardapio_config = menu_diario.get("carnes", [])
+        carnes_rend_cliente = carregar_carnes_rendimento()
+        
+        carnes_disponiveis_cardapio = []
+        for carne_nome in carnes_cardapio_config:
+            encontrada = False
+            for c in carnes_rend_cliente:
+                if c['nome_carne'].strip().lower() == carne_nome.strip().lower():
+                    if float(c['qtd_atual_disponivel']) > 0:
+                        carnes_disponiveis_cardapio.append(carne_nome)
+                    encontrada = True
+                    break
+            if not encontrada:
+                carnes_disponiveis_cardapio.append(carne_nome)
+
+        if not carnes_disponiveis_cardapio:
+            carnes_disponiveis_cardapio = ["Indisponível"]
+
+        with st.container():
+            col_qtd, col_carne = st.columns([1, 3])
+            with col_qtd:
+                quantidade = st.number_input("Quantidade:", min_value=0, value=0, step=1, key=f"qtd_marmita_{k}")
+            with col_carne:
+                carne_escolhida = st.selectbox("Escolha a Opção de Carne:", carnes_disponiveis_cardapio, key=f"carne_sel_{k}")
+            
+            tipo_arroz_feijao = st.radio("Escolha a Base do Prato:", menu_diario["tipos_arroz"], horizontal=True, key=f"base_sel_{k}")
+
+            acomps_removidos = []
+            cols_acomp = st.columns(3)
+            for index, acrod in enumerate(menu_diario["acompanhamentos_padrao"]):
+                if not cols_acomp[index % 3].checkbox(f"Incluir {acrod}", value=True, key=f"acomp_{acrod}_{k}"):
+                    acomps_removidos.append(acrod)
+                    
+            obs_marmita = st.text_input("Observação / Preferência:", key=f"obs_input_{k}")
+
+            if st.button("➕ Adicionar Refeição ao Carrinho", type="primary"):
+                if not nome_cliente or not telefone_cliente:
+                    st.error("Preencha seu Nome e Telefone.")
+                elif quantidade <= 0:
+                    st.error("Selecione quantidade maior que 0.")
+                elif carne_escolhida == "Indisponível":
+                    st.error("Essa carne está esgotada.")
+                else:
+                    preco_total_item = float(menu_diario["preco_marmita"]) * quantidade
+                    base_simp = tipo_arroz_feijao.lower()
+                    desc_principal = f"{quantidade} {carne_escolhida.lower()} {base_simp}"
+                    
+                    st.session_state.carrinho_atual.append({
+                        "quantidade": quantidade,
+                        "item_principal": desc_principal,
+                        "detalhes": obs_marmita,
+                        "preco": preco_total_item
+                    })
+                    st.session_state.form_refeicao_key += 1
+                    st.success("✅ Refeição adicionada ao carrinho com sucesso!")
                     st.rerun()
-    fechamentos = s.svc_caixa.consultar_fechamentos()
-    if fechamentos:
-        st.markdown("##### Fechamentos anteriores")
-        st.dataframe([{"Data/hora": f"{f.data_hora:%d/%m/%Y %H:%M}", "Responsável": f.responsavel,
-                       "Esperado": f"R$ {f.saldo_esperado:.2f}", "Físico": f"R$ {f.saldo_fisico:.2f}",
-                       "Diferença": f"R$ {f.diferenca:.2f}", "Situação": f.situacao.value}
-                      for f in fechamentos], hide_index=True)
 
+        st.divider()
+        st.markdown("### 🥤 2️⃣ Bebidas e Refrigerantes")
+        
+        # Barra de Pesquisa de Bebidas
+        termo_busca = st.text_input("🔍 Pesquisar refrigerante, suco ou bebida...", key="busca_bebida_cliente").lower()
 
-def aba_folha(s, usuario) -> None:
-    st.subheader("Funcionários e pagamentos")
-    with st.expander("➕ Cadastrar funcionário"):
-        with st.form("form_funcionario", clear_on_submit=True):
-            nome = st.text_input("Nome completo", key="func_nome")
-            cargo = st.text_input("Cargo (ex.: Entregador, Cozinheira)", key="func_cargo")
-            if st.form_submit_button("Cadastrar funcionário"):
-                ok, _ = tentar(lambda: s.funcionarios.salvar(Funcionario(nome, cargo)))
-                if ok:
-                    avisar(f"Funcionário {nome} cadastrado.")
-                    st.rerun()
+        estoque_cliente = carregar_estoque()
+        refris_outros = [i for i in estoque_cliente if i["categoria"] == "Bebidas" and i["qtd"] > 0]
 
-    funcionarios = s.funcionarios.listar()
-    for func in funcionarios:
-        col_info, col_acao = st.columns([3, 1])
-        col_info.write(f"{func.nome} — {func.cargo} ({func.status.value})")
-        if col_acao.button("Inativar" if func.ativo else "Ativar", key=f"func_{func.id_funcionario}"):
-            if func.ativo:
-                func.inativar()
-            else:
-                func.ativar()
-            s.funcionarios.salvar(func)
-            st.rerun()
+        if termo_busca:
+            refris_outros = [i for i in refris_outros if termo_busca in i['item'].lower()]
 
-    ativos = {f.id_funcionario: f.nome for f in funcionarios if f.ativo}
-    if ativos:
-        st.markdown("##### Registrar pagamento")
-        with st.form("form_pagamento", clear_on_submit=True):
-            id_func = st.selectbox("Funcionário", list(ativos), format_func=ativos.get, key="pag_func")
-            valor = st.text_input("Valor (R$)", key="pag_valor")
-            competencia = st.date_input("Competência", value=date.today(), key="pag_competencia")
-            descricao = st.text_input("Descrição (diária, salário, adiantamento)", key="pag_descricao")
-            if st.form_submit_button("Registrar (fica Pendente)"):
-                ok, _ = tentar(lambda: s.svc_caixa.registrar_pagamento(
-                    s.funcionarios.obter(id_func), valor, competencia, descricao))
-                if ok:
-                    avisar("Pagamento registrado como Pendente.")
-                    st.rerun()
-
-    if funcionarios:
-        st.markdown("##### Histórico de pagamentos")
-        todos = {f.id_funcionario: f.nome for f in funcionarios}
-        id_hist = st.selectbox("Funcionário", list(todos), format_func=todos.get, key="hist_func")
-        status_hist = st.selectbox("Status", ["Todos"] + [x.value for x in StatusPagamento],
-                                   key="hist_status")
-        filtro = None if status_hist == "Todos" else StatusPagamento(status_hist)
-        for pg in s.svc_caixa.historico_pagamentos(s.funcionarios.obter(id_hist), filtro):
-            with st.container(border=True):
-                st.write(f"{pg} · competência {pg.competencia:%d/%m/%Y}")
-                if pg.comprovante:
-                    st.caption(f"📎 {pg.comprovante}")
-                if pg.status is StatusPagamento.PENDENTE:
-                    if st.button("Marcar como realizado (gera saída no caixa)",
-                                 key=f"realizar_{pg.id_pagamento}"):
-                        ok, _ = tentar(lambda: s.svc_caixa.realizar_pagamento(pg))
-                        if ok:
-                            avisar("Pagamento realizado e saída lançada no caixa (RN01).")
+        if not refris_outros:
+            st.info("Nenhuma bebida encontrada com esse termo.")
+        else:
+            kb = st.session_state.form_bebida_key
+            cols_grid = st.columns(3)
+            for idx, r in enumerate(refris_outros):
+                col_target = cols_grid[idx % 3]
+                with col_target:
+                    st.markdown(f"**{r['item']}**")
+                    if r.get("imagem_path") and os.path.exists(r["imagem_path"]):
+                        st.image(r["imagem_path"], width=120)
+                    st.write(f"Preço: **R$ {r['preco_unitario']:.2f}**")
+                    st.write(f"Disponível: **{int(r['qtd'])} un**")
+                    
+                    # Quantidade com valor inicial 0 e key dinâmica para resetar após adicionar
+                    qtd_comprar = st.number_input("Qtd:", min_value=0, max_value=int(r['qtd']), value=0, step=1, key=f"grid_qtd_{r['id']}_{kb}")
+                    
+                    if st.button(f"Adicionar", key=f"btn_add_bev_{r['id']}_{kb}"):
+                        if not nome_cliente or not telefone_cliente:
+                            st.error("Preencha seu Nome e Telefone.")
+                        elif qtd_comprar <= 0:
+                            st.error("Selecione quantidade maior que 0.")
+                        else:
+                            baixar_estoque_item(r['item'], qtd_comprar)
+                            st.session_state.carrinho_atual.append({
+                                "quantidade": qtd_comprar,
+                                "item_principal": f"{qtd_comprar}x {r['item']}",
+                                "detalhes": "",
+                                "preco": float(r['preco_unitario']) * qtd_comprar,
+                                "item_estoque_nome": r['item']
+                            })
+                            st.session_state.form_bebida_key += 1
+                            st.success(f"✅ {qtd_comprar}x {r['item']} adicionado!")
                             st.rerun()
-                arquivo = st.file_uploader("Comprovante (PDF, JPG ou PNG)",
-                                           type=["pdf", "jpg", "jpeg", "png"],
-                                           key=f"upload_{pg.id_pagamento}")
-                if arquivo is not None and st.button("Anexar comprovante",
-                                                     key=f"anexar_{pg.id_pagamento}"):
-                    PASTA_COMPROVANTES.mkdir(parents=True, exist_ok=True)
-                    destino = PASTA_COMPROVANTES / f"pagamento_{pg.id_pagamento}_{Path(arquivo.name).name}"
-                    destino.write_bytes(arquivo.getvalue())
-                    ok, _ = tentar(lambda: s.svc_caixa.anexar_comprovante(
-                        pg, destino.relative_to(RAIZ).as_posix()))
-                    if ok:
-                        avisar("Comprovante anexado.")
+                st.markdown("---")
+
+        # Seção de Sucos Naturais
+        st.markdown("### 🧃 3️⃣ Sucos Naturais (Copo ou Jarra)")
+        ks = st.session_state.form_suco_key
+        cols_suco = st.columns(2)
+        idx_s = 0
+        for chave_suco, preco_suco in precos_sucos.items():
+            col_target_s = cols_suco[idx_s % 2]
+            with col_target_s:
+                st.markdown(f"**{chave_suco}**")
+                st.write(f"Preço: **R$ {preco_suco:.2f}**")
+                qtd_suco = st.number_input("Qtd:", min_value=0, value=0, step=1, key=f"suco_qtd_{chave_suco}_{ks}")
+                
+                if st.button("Adicionar Suco", key=f"btn_add_suco_{chave_suco}_{ks}"):
+                    if not nome_cliente or not telefone_cliente:
+                        st.error("Preencha seu Nome e Telefone.")
+                    elif qtd_suco <= 0:
+                        st.error("Selecione quantidade maior que 0.")
+                    else:
+                        preco_total_suco = float(preco_suco) * qtd_suco
+                        st.session_state.carrinho_atual.append({
+                            "quantidade": qtd_suco,
+                            "item_principal": f"{qtd_suco}x Suco de {chave_suco}",
+                            "detalhes": "Suco Natural",
+                            "preco": preco_total_suco
+                        })
+                        st.session_state.form_suco_key += 1
+                        st.success(f"✅ {qtd_suco}x {chave_suco} adicionado!")
                         st.rerun()
+            idx_s += 1
+            st.markdown("---")
 
+    else:
+        st.markdown("### 🎙️ Fale ou Digite o seu Pedido Completo")
+        texto_fala = st.text_area("Digite ou dite o pedido:")
+        if st.button("⚡ Processar Pedido"):
+            if not nome_cliente or not telefone_cliente:
+                st.error("Preencha Nome e Telefone.")
+            else:
+                for item_det in processar_fala_inteligente(texto_fala, float(menu_diario["preco_marmita"]), precos_sucos):
+                    st.session_state.carrinho_atual.append(item_det)
+                st.success("Pedido inteligente adicionado!")
+                st.rerun()
 
-def aba_historico(s, usuario) -> None:
-    st.subheader("Histórico de pedidos")
-    col_canal, col_status = st.columns(2)
-    canal = col_canal.selectbox("Canal", ["Todos"] + [c.value for c in Canal], key="hist_canal")
-    status = col_status.selectbox("Status final", ["Todos", StatusPedido.FINALIZADO.value,
-                                                   StatusPedido.CANCELADO.value], key="hist_ped_status")
-    termo = st.text_input("Cliente (nome ou telefone)", key="hist_cliente")
-    usar_data = st.checkbox("Filtrar por data", key="hist_usar_data")
-    data = st.date_input("Data", value=date.today(), key="hist_data") if usar_data else None
-    pedidos = s.svc_pedidos.historico(
-        data, None, None if canal == "Todos" else Canal(canal),
-        None if status == "Todos" else StatusPedido(status))
-    if termo.strip():
-        ids = {c.id_cliente for c in s.svc_pedidos.buscar_clientes(termo)}
-        pedidos = [p for p in pedidos if p.cliente and p.cliente.id_cliente in ids]
-    if not pedidos:
-        st.caption("Nenhum pedido encontrado.")
-        return
-    st.dataframe([{"Pedido": f"#{p.id_pedido}", "Data": f"{p.data_hora:%d/%m/%Y %H:%M}",
-                   "Cliente/Mesa": p.cliente.nome if p.cliente else f"Mesa {p.mesa}",
-                   "Canal": p.canal.value, "Modalidade": p.modalidade.value,
-                   "Status": p.status.value, "Total": f"R$ {p.total:.2f}"}
-                  for p in pedidos], hide_index=True)
+    st.divider()
+    st.markdown("### 🛒 Seu Pedido Atual")
+    if not st.session_state.carrinho_atual:
+        st.info("Carrinho vazio.")
+    else:
+        total_geral = 0.0
+        for i, item in enumerate(st.session_state.carrinho_atual):
+            col_c1, col_c2, col_c3 = st.columns([3, 1, 1])
+            with col_c1:
+                st.write(f"• **{item['item_principal']}**")
+            with col_c2:
+                st.write(f"R$ {item['preco']:.2f}")
+            with col_c3:
+                if st.button("Remover", key=f"rem_{i}"):
+                    if "item_estoque_nome" in item:
+                        estornar_estoque_item(item["item_estoque_nome"], item["quantidade"])
+                    st.session_state.carrinho_atual.pop(i)
+                    st.rerun()
+            total_geral += item["preco"]
+            
+        st.markdown(f"### 💰 **Total: R$ {total_geral:.2f}**")
+        
+        st.divider()
+        forma_pagamento = st.selectbox("Forma de Pagamento:", ["Pix", "Dinheiro", "Cartão na Retirada"])
+        info_formal = st.selectbox("Deseja informação formal / nota?", ["Não", "Sim"])
 
+        if st.button("🚀 Finalizar e Enviar Pedido via WhatsApp", type="primary"):
+            if not nome_cliente or not telefone_cliente:
+                st.error("Informe seu Nome e Telefone.")
+            else:
+                linhas = [f"{it['item_principal']} - R$ {it['preco']:.2f}" for it in st.session_state.carrinho_atual]
+                texto_itens = "\n\n".join(linhas)
+                salvar_pedido(date.today(), nome_cliente, telefone_cliente, horario_retirada, texto_itens.replace("\n", " | "), total_geral, forma_pagamento, info_formal)
+                
+                link_wa = f"https://wa.me/5599981370792?text=" + urllib.parse.quote(f"NOVO PEDIDO:\nCliente: {nome_cliente}\nRetirada: {horario_retirada}\n\n{texto_itens}\n\nPagamento: {forma_pagamento}\nTotal: R$ {total_geral:.2f}")
+                st.session_state.carrinho_atual = []
+                st.success("Pedido registrado com sucesso!")
+                st.markdown(f"### 👉 [Clique aqui para abrir o WhatsApp]({link_wa})", unsafe_allow_html=True)
 
-# ------------------------------------------------------------------- main
-def main() -> None:
-    estilo()
-    conn = conectar(str(CAMINHO_BANCO))
-    try:
-        criar_esquema(conn)
-        garantir_dados_iniciais(conn)
-        s = montar(conn)
-        mostrar_avisos()
-
-        login = st.session_state.get("login")
-        usuario = s.usuarios.obter_por_login(login) if login else None
-        if usuario is None:
-            tela_login(s)
-            return
-
-        col_nome, col_sair = st.columns([3, 1])
-        col_nome.caption(f"👤 {usuario.descricao()}")
-        if col_sair.button("Sair"):
-            st.session_state["login"] = None
+st.markdown("<br><br><br>", unsafe_allow_html=True)
+st.markdown("---")
+with st.expander("🔐 Acesso Administrativo"):
+    senha_digitada = st.text_input("Senha de Administrador:", type="password", key="adm_pass_input")
+    if st.button("🔑 Entrar no Painel"):
+        if senha_digitada == "1234":
+            st.session_state.modo_admin = True
+            st.success("Acesso liberado!")
             st.rerun()
-
-        abas = []
-        if usuario.tem_permissao("pedidos.registrar"):
-            abas.append(("🧾 Pedido", aba_novo_pedido))
-        if usuario.tem_permissao("pedidos.consultar"):
-            abas.append(("🍳 Cozinha", aba_cozinha))
-        if usuario.tem_permissao("entregas.atribuir") or usuario.tem_permissao("entregas.consultar"):
-            abas.append(("🛵 Entregas", aba_entregas))
-        if usuario.tem_permissao("caixa.consultar"):
-            abas.append(("💰 Caixa", aba_caixa))
-        if usuario.tem_permissao("pagamentos.gerenciar"):
-            abas.append(("👥 Folha", aba_folha))
-        if usuario.tem_permissao("pedidos.consultar"):
-            abas.append(("📜 Histórico", aba_historico))
-
-        if not abas:
-            st.warning("Seu perfil não tem telas disponíveis.")
-            return
-        for aba, (_, funcao) in zip(st.tabs([nome for nome, _ in abas]), abas):
-            with aba:
-                funcao(s, usuario)
-    finally:
-        conn.close()
-
-
-if __name__ == "__main__":
-    main()
+        else:
+            st.error("Senha incorreta!")
